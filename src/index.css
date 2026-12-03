@@ -1,0 +1,104 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-bengali: "Hind Siliguri", "Noto Sans Bengali", system-ui, sans-serif;
+    --font-display: "Cormorant Garamond", "Hind Siliguri", Georgia, serif;
+    --font-sans: "Plus Jakarta Sans", "Hind Siliguri", system-ui, sans-serif;
+    --font-arabic: "Noto Naskh Arabic", "Hind Siliguri", serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  }
+
+  html {
+    font-family: var(--font-bengali);
+    scroll-behavior: smooth;
+  }
+
+  html[lang="en"],
+  html[lang="fr"],
+  html[lang="es"] {
+    font-family: var(--font-sans);
+  }
+
+  html[dir="rtl"] {
+    font-family: var(--font-arabic);
+  }
+
+  .font-editorial {
+    font-family: var(--font-display);
+  }
+
+  .font-bengali {
+    font-family: var(--font-bengali);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .headline-balance {
+    text-wrap: balance;
+  }
+}
+
+/* Custom Leaflet refinement for archival map aesthetics */
+.leaflet-container {
+  font-family: var(--font-bengali);
+  background: #e8ece8;
+}
+
+.dark .leaflet-container {
+  background: #141c19;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 0.75rem;
+  box-shadow: 0 14px 34px -10px rgba(0, 0, 0, 0.28);
+  padding: 0;
+  overflow: hidden;
+}
+
+.leaflet-popup-content {
+  margin: 0 !important;
+}
+
+.leaflet-div-icon.bd-map-pin,
+.leaflet-div-icon.bd-map-cluster {
+  background: transparent;
+  border: none;
+}
+
+/* Crisp Positron (Light) & Dark Matter fallback filters when CARTO_API_KEY is not yet configured */
+.map-tile-light-fallback {
+  filter: grayscale(0.78) brightness(1.06) contrast(0.94);
+}
+
+.map-tile-dark-fallback {
+  filter: invert(1) hue-rotate(180deg) brightness(0.92) contrast(0.92) saturate(0.75);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  header,
+  nav,
+  footer,
+  .print\:hidden {
+    display: none !important;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #1c1917 !important;
+  }
+}

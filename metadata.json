@@ -1,0 +1,6 @@
+{
+  "name": "বাংলার ইতিহাস — Bangladesh Heritage & History Explorer",
+  "description": "বাংলাদেশের ৮ বিভাগ, ৬৪ জেলা, উপজেলা, গ্রাম এবং ঐতিহাসিক স্থানের প্রামাণ্য ডিজিটাল বিশ্বকোষ — A comprehensive multilingual digital encyclopedia documenting the history, geography, heritage, and culture of Bangladesh.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
