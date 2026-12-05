@@ -2,12 +2,9 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { isServerlessRuntime } from '../db/index.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const LOCAL_UPLOADS_ROOT = path.resolve(__dirname, '../../public/uploads');
+const LOCAL_UPLOADS_ROOT = path.resolve(process.cwd(), 'public/uploads');
 
 export const MAX_IMAGE_BYTES = 4 * 1024 * 1024; // 4 MB binary cap
 

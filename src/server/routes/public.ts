@@ -26,8 +26,8 @@ import {
   travelReviews,
   userContributions,
 } from '../../db/schema.ts';
-import { AuthRequest, optionalAuth, requireAuth } from '../../middleware/auth.ts';
-import { GroundedRecord, runHistoryAssistant } from '../ai.ts';
+import { type AuthRequest, optionalAuth, requireAuth } from '../../middleware/auth.ts';
+import { type GroundedRecord, runHistoryAssistant } from '../ai.ts';
 import { getOrSetCache } from '../cache.ts';
 import { getPersonalityDossier } from '../../lib/personalityAssets.ts';
 
@@ -51,12 +51,20 @@ function enrichPersonality<T extends { slug: string; nameBn: string }>(p: T) {
 const router = Router();
 
 // Ensure lazy seed runs before any public query
-router.use(async (_req, res, next) => {
+router.use(async (req, res, next) => {
   try {
     await ensureSeeded();
     next();
   } catch (error: any) {
-    res.status(503).json({ error: error.message || 'Database is initializing. Please retry.' });
+    const pgCode = error?.code || error?.cause?.code || error?.cause?.cause?.code;
+    console.error('[public-init] Database initialization failed:', {
+      path: req.path,
+      code: pgCode,
+      message: error?.message || 'Unknown initialization error',
+    });
+    res.status(503).json({
+      error: error?.message || 'Database is initializing. Please retry.',
+    });
   }
 });
 
@@ -306,9 +314,23 @@ router.get('/bootstrap', async (_req, res) => {
     });
 
     sendCached(res, data, hit, 120);
-  } catch (error) {
-    console.error('Bootstrap failed:', error);
-    res.status(500).json({ error: 'Failed to load encyclopedia data.' });
+  } catch (error: any) {
+    const pgCode = error?.code || error?.cause?.code;
+    console.error('[bootstrap] Failed to query encyclopedia data:', {
+      code: pgCode,
+      message: error?.message || 'Unknown bootstrap error',
+    });
+    const isDbOutage =
+      pgCode === '42P01' ||
+      pgCode === '28P01' ||
+      pgCode === 'ECONNREFUSED' ||
+      pgCode === 'ENOTFOUND' ||
+      pgCode === 'ETIMEDOUT';
+    res.status(isDbOutage ? 503 : 500).json({
+      error: isDbOutage
+        ? 'Database service is unavailable or schema is not initialized.'
+        : 'Failed to load encyclopedia data.',
+    });
   }
 });
 

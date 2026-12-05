@@ -27,7 +27,7 @@ import {
   userContributions,
   users,
 } from '../../db/schema.ts';
-import { ADMIN_PANEL_ROLES, AuthRequest, requireAuth, requireRole } from '../../middleware/auth.ts';
+import { ADMIN_PANEL_ROLES, type AuthRequest, requireAuth, requireRole } from '../../middleware/auth.ts';
 import { AiConfigurationError, runAiTranslation, runResearchAssistant } from '../ai.ts';
 import { getPerformanceSnapshot, invalidateCache } from '../cache.ts';
 import {

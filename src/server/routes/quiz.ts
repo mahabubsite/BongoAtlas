@@ -12,7 +12,7 @@ import {
   userQuizStats,
   users,
 } from '../../db/schema.ts';
-import { AuthRequest, optionalAuth, requireAuth } from '../../middleware/auth.ts';
+import { type AuthRequest, optionalAuth, requireAuth } from '../../middleware/auth.ts';
 import { getOrSetCache, invalidateCache } from '../cache.ts';
 
 const router = Router();

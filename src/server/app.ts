@@ -3,7 +3,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
-import { fileURLToPath } from 'url';
 import publicRoutes from './routes/public.ts';
 import adminRoutes from './routes/admin.ts';
 import quizRoutes from './routes/quiz.ts';
@@ -16,9 +15,7 @@ import { checkDatabaseHealth, db, isServerlessRuntime } from '../db/index.ts';
 import { ensureSeeded } from '../db/seed.ts';
 import { articles, districts, divisions, historicalPlaces, quizCategories } from '../db/schema.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const PROJECT_ROOT = path.resolve(__dirname, '../..');
+const PROJECT_ROOT = process.cwd();
 
 function resolveBaseUrl(req: express.Request): string {
   const configured = process.env.APP_URL?.trim();
@@ -110,6 +107,24 @@ export function createApiApp(): express.Express {
 
   // Security headers & JSON body parsing (8mb allows 4MB base64 admin image uploads)
   app.set('trust proxy', 1);
+
+  // Restore original API subpath if Vercel's rewrite maps /api/(.*) -> /api?__path=$1
+  app.use((req, _res, next) => {
+    const rawPath = req.query?.__path;
+    if (typeof rawPath === 'string' && rawPath.length > 0 && req.path === '/api') {
+      try {
+        const parsed = new URL(req.originalUrl, 'http://localhost');
+        parsed.searchParams.delete('__path');
+        const cleanedSubpath = rawPath.replace(/^\/+/, '');
+        const qs = parsed.searchParams.toString();
+        req.url = `/api/${cleanedSubpath}${qs ? `?${qs}` : ''}`;
+      } catch {
+        // Keep original req.url if parsing fails
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '8mb' }));
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -242,9 +257,14 @@ export function createApiApp(): express.Express {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Global sanitized error handler (never expose raw stack traces to browser)
-  app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    console.error('Unhandled Express error:', err);
+  // Global sanitized error handler (never expose raw stack traces or secrets to browser)
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[express-error]', {
+      method: req.method,
+      path: req.path,
+      code: err?.code || err?.cause?.code || undefined,
+      message: err?.message || 'Unknown error',
+    });
     if (res.headersSent) return;
     const status = typeof err?.status === 'number' ? err.status : 500;
     res.status(status).json({

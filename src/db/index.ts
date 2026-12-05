@@ -247,7 +247,16 @@ export async function checkDatabaseHealth(): Promise<{
   try {
     await pool.query('SELECT 1 AS ok');
     return { ok: true, mode, latencyMs: Math.round(performance.now() - start) };
-  } catch {
+  } catch (err: any) {
+    const safeMsg = String(err?.message || 'Database connection failed').replace(
+      /postgres(?:ql)?:\/\/[^\s]+/gi,
+      '[redacted-db-uri]'
+    );
+    console.error('[db-health] Health check failed:', {
+      mode,
+      code: err?.code || err?.cause?.code || undefined,
+      message: safeMsg,
+    });
     return {
       ok: false,
       mode,
