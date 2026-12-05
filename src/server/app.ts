@@ -240,6 +240,19 @@ export function createApiApp(): express.Express {
     };
   }
 
+  // Lightweight zero-DB ping endpoint (mirrors api/ping.mjs in local / AI Studio runtime)
+  app.get('/api/ping', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      stage: 'basic-node-function',
+      endpoint: '/api/ping',
+      runtime: serverless ? 'vercel-serverless' : 'node-standalone',
+      nodeVersion: process.version,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   // Diagnostic health endpoint (safe — booleans & status only, never exposes secrets or stack traces)
   app.get('/api/health', async (_req, res) => {
     const dbStatus = await checkDatabaseHealth();
