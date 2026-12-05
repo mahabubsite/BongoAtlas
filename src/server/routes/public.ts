@@ -1643,8 +1643,12 @@ router.post('/ai/history-assistant', async (req, res) => {
     });
   } catch (error: any) {
     console.error('AI History Assistant error:', error);
-    res.status(500).json({
-      error: error.message || 'AI সহায়ক এই মুহূর্তে উত্তর দিতে পারছে না। অনুগ্রহ করে পরে চেষ্টা করুন।',
+    const status = typeof error?.statusCode === 'number' ? error.statusCode : 500;
+    res.status(status).json({
+      error:
+        status === 503
+          ? error.message
+          : 'AI সহায়ক এই মুহূর্তে উত্তর দিতে পারছে না। অনুগ্রহ করে পরে চেষ্টা করুন।',
     });
   }
 });

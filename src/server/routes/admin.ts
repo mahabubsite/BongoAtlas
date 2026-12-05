@@ -1,8 +1,4 @@
 import { Router } from 'express';
-import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
 import { asc, count, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
@@ -32,12 +28,13 @@ import {
   users,
 } from '../../db/schema.ts';
 import { ADMIN_PANEL_ROLES, AuthRequest, requireAuth, requireRole } from '../../middleware/auth.ts';
-import { runAiTranslation, runResearchAssistant } from '../ai.ts';
+import { AiConfigurationError, runAiTranslation, runResearchAssistant } from '../ai.ts';
 import { getPerformanceSnapshot, invalidateCache } from '../cache.ts';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const UPLOADS_ROOT = path.resolve(__dirname, '../../../public/uploads');
+import {
+  StorageConfigurationError,
+  StorageValidationError,
+  uploadHeritageImage,
+} from '../storage.ts';
 
 const router = Router();
 
@@ -75,17 +72,6 @@ function sanitizeServerHtml(raw: string | null | undefined): string | null {
   return clean.trim() || null;
 }
 
-function detectImageExtension(buf: Buffer): '.jpg' | '.png' | '.webp' | '.gif' | null {
-  if (buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';
-  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return '.png';
-  const ascii4 = buf.subarray(0, 4).toString('ascii');
-  const ascii6 = buf.subarray(0, 6).toString('ascii');
-  if (ascii6 === 'GIF87a' || ascii6 === 'GIF89a') return '.gif';
-  if (ascii4 === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
-  return null;
-}
-
 function sanitizeChaptersPayload(chapters: any[] | null | undefined) {
   if (!Array.isArray(chapters)) return chapters;
   return chapters.slice(0, 40).map((ch, idx) => ({
@@ -106,7 +92,7 @@ function sanitizeChaptersPayload(chapters: any[] | null | undefined) {
   }));
 }
 
-// 0. Secure Admin Image Upload (Magic-byte verified JPEG/PNG/WebP/GIF, max 4MB binary)
+// 0. Secure Admin Image Upload (Cloudflare R2 on Vercel; local disk fallback in standalone Node/AI Studio)
 router.post('/upload-image', requireRole(['super_admin', 'admin', 'editor', 'researcher']), async (req: AuthRequest, res) => {
   try {
     const schema = z.object({
@@ -118,36 +104,20 @@ router.post('/upload-image', requireRole(['super_admin', 'admin', 'editor', 'res
       return res.status(400).json({ error: 'Invalid image upload payload (max 4MB image supported).' });
     }
 
-    const match = /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(
-      parsed.data.dataUrl.trim()
-    );
-    if (!match) {
-      return res.status(400).json({ error: 'Only JPEG, PNG, WebP, or GIF image uploads are permitted.' });
+    const uploaded = await uploadHeritageImage(parsed.data.dataUrl);
+    await logAudit(req, 'UPLOAD_IMAGE', 'media', uploaded.filename, {
+      bytes: uploaded.bytes,
+      provider: uploaded.provider,
+      label: parsed.data.label || null,
+    });
+    res.status(201).json({ url: uploaded.url, bytes: uploaded.bytes, provider: uploaded.provider });
+  } catch (error: any) {
+    if (error instanceof StorageValidationError) {
+      return res.status(400).json({ error: error.message });
     }
-
-    const buffer = Buffer.from(match[1], 'base64');
-    if (buffer.length === 0 || buffer.length > 4 * 1024 * 1024) {
-      return res.status(400).json({ error: 'Image size must be under 4 MB.' });
+    if (error instanceof StorageConfigurationError) {
+      return res.status(503).json({ error: error.message });
     }
-
-    const ext = detectImageExtension(buffer);
-    if (!ext) {
-      return res.status(400).json({ error: 'Uploaded file failed image signature verification.' });
-    }
-
-    fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
-    const filename = `place-${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`;
-    const targetPath = path.resolve(UPLOADS_ROOT, filename);
-    const rootWithSep = UPLOADS_ROOT.endsWith(path.sep) ? UPLOADS_ROOT : UPLOADS_ROOT + path.sep;
-    if (!targetPath.startsWith(rootWithSep)) {
-      return res.status(400).json({ error: 'Invalid upload destination.' });
-    }
-
-    await fs.promises.writeFile(targetPath, buffer);
-    const publicUrl = `/uploads/${filename}`;
-    await logAudit(req, 'UPLOAD_IMAGE', 'media', filename, { bytes: buffer.length, label: parsed.data.label || null });
-    res.status(201).json({ url: publicUrl, bytes: buffer.length });
-  } catch (error) {
     console.error('Admin image upload error:', error);
     res.status(500).json({ error: 'Failed to save uploaded image.' });
   }
@@ -975,7 +945,10 @@ router.post('/ai/translate', requireRole(['super_admin', 'admin', 'editor', 'tra
     res.json(saved);
   } catch (error: any) {
     console.error('AI translation error:', error);
-    res.status(500).json({ error: error.message || 'AI translation failed.' });
+    if (error instanceof AiConfigurationError) {
+      return res.status(503).json({ error: error.message });
+    }
+    res.status(500).json({ error: 'AI translation failed.' });
   }
 });
 
@@ -1021,7 +994,10 @@ router.post('/ai/research', requireRole(['super_admin', 'admin', 'editor', 'rese
     res.json(out);
   } catch (error: any) {
     console.error('AI research assistant error:', error);
-    res.status(500).json({ error: error.message || 'AI Research Assistant failed.' });
+    if (error instanceof AiConfigurationError) {
+      return res.status(503).json({ error: error.message });
+    }
+    res.status(500).json({ error: 'AI Research Assistant failed.' });
   }
 });
 

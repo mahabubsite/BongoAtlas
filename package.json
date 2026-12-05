@@ -9,9 +9,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "db:push": "drizzle-kit push --config=src/db/drizzle.config.ts",
+    "db:verify": "node scripts/verify-database.mjs",
+    "smoke-test": "node scripts/smoke-test.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1184.0",
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
     "@types/dompurify": "^3.0.5",

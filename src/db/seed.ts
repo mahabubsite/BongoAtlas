@@ -1,5 +1,5 @@
 import { count, eq } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, getDatabaseMode, isDatabaseConfigured, pool } from './index.ts';
 import {
   articles,
   contentSources,
@@ -30,15 +30,61 @@ import {
 } from './seedData.ts';
 import { ensureUpgradeSeeded } from './seedUpgrade.ts';
 
+const SEED_ADVISORY_LOCK_KEY = 75861042;
 let seedPromise: Promise<void> | null = null;
 let seededInMemory = false;
 
+async function isAlreadyFullySeeded(): Promise<boolean> {
+  const [divRes, placeRes] = await Promise.all([
+    db.select({ value: count() }).from(divisions),
+    db.select({ value: count() }).from(historicalPlaces),
+  ]);
+  return Number(divRes[0]?.value || 0) >= 8 && Number(placeRes[0]?.value || 0) >= 80;
+}
+
 export async function ensureSeeded(): Promise<void> {
-  if (seededInMemory) return;
+  if (seededInMemory || process.env.SKIP_AUTO_SEED === 'true') {
+    seededInMemory = true;
+    return;
+  }
+  if (!isDatabaseConfigured()) {
+    const mode = getDatabaseMode();
+    throw new Error(
+      mode === 'invalid_url'
+        ? 'DATABASE_URL is malformed. Provide a valid postgres:// or postgresql:// URI.'
+        : 'Database environment variables are not configured (set DATABASE_URL or SQL_*).'
+    );
+  }
   if (seedPromise) return seedPromise;
 
   seedPromise = (async () => {
+    let lockClient: any = null;
     try {
+      // Fast path for warm/populated production databases (1 round trip, zero writes, zero locks)
+      if (await isAlreadyFullySeeded()) {
+        seededInMemory = true;
+        return;
+      }
+
+      // Acquire cross-instance PostgreSQL advisory lock so simultaneous Vercel serverless cold starts
+      // cannot execute conflicting seed operations at the same time.
+      try {
+        lockClient = await pool.connect();
+        await lockClient.query('SELECT pg_advisory_lock($1)', [SEED_ADVISORY_LOCK_KEY]);
+      } catch {
+        // If pooled connection mode doesn't support session advisory locks, proceed with idempotent ON CONFLICT DO NOTHING inserts
+        if (lockClient) {
+          lockClient.release();
+          lockClient = null;
+        }
+      }
+
+      // Re-check after acquiring lock in case another serverless instance finished seeding first
+      if (await isAlreadyFullySeeded()) {
+        seededInMemory = true;
+        return;
+      }
+
       const existing = await db.select({ value: count() }).from(divisions);
       if (Number(existing[0]?.value || 0) >= 8) {
         await ensureUpgradeSeeded();
@@ -378,6 +424,16 @@ export async function ensureSeeded(): Promise<void> {
       seedPromise = null;
       console.error('Database seeding failed:', error);
       throw new Error('Database initialization failed. Please try again shortly.', { cause: error });
+    } finally {
+      if (lockClient) {
+        try {
+          await lockClient.query('SELECT pg_advisory_unlock($1)', [SEED_ADVISORY_LOCK_KEY]);
+        } catch {
+          // ignore unlock error on closing socket
+        } finally {
+          lockClient.release();
+        }
+      }
     }
   })();
 

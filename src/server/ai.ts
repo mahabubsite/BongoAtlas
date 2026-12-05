@@ -1,9 +1,19 @@
 import { GoogleGenAI, Type } from '@google/genai';
 
+export class AiConfigurationError extends Error {
+  statusCode = 503;
+}
+
+export function isGeminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
+
 function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
+    throw new AiConfigurationError(
+      'AI ফিচারের জন্য সার্ভারে GEMINI_API_KEY কনফিগার করা হয়নি (GEMINI_API_KEY is not configured on the server).'
+    );
   }
   return new GoogleGenAI({
     apiKey,

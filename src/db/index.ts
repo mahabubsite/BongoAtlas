@@ -1,5 +1,5 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
+import { Pool, type PoolConfig } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
@@ -14,6 +14,10 @@ const TRANSIENT_PG_CODES = new Set([
   '08003', // connection_does_not_exist
   '08006', // connection_failure
   'ECONNRESET',
+  'ECONNREFUSED',
+  'ENOTCONN',
+  'ENOENT', // Cloud SQL Unix socket momentarily recreating (.s.PGSQL.5432)
+  'EAI_AGAIN',
   'EPIPE',
   'ETIMEDOUT',
 ]);
@@ -27,45 +31,176 @@ function isTransientConnectionError(err: any): boolean {
     msg.includes('connection terminated unexpectedly') ||
     msg.includes('connection terminated') ||
     msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('.s.pgsql.') ||
     msg.includes('socket hang up') ||
     msg.includes('terminating connection') ||
-    msg.includes('client has encountered a connection error')
+    msg.includes('client has encountered a connection error') ||
+    msg.includes('connection ended unexpectedly')
   );
 }
 
 function isReadOnlySql(queryArg: any): boolean {
-  const sqlText = typeof queryArg === 'string' ? queryArg : typeof queryArg?.text === 'string' ? queryArg.text : '';
+  const sqlText =
+    typeof queryArg === 'string'
+      ? queryArg
+      : typeof queryArg?.text === 'string'
+        ? queryArg.text
+        : '';
   const trimmed = sqlText.trim().toLowerCase();
   return trimmed.startsWith('select ') || trimmed.startsWith('with ');
 }
 
-export const createPool = () => {
-  if (!global._postgresPool) {
-    const pool = new Pool({
-      host: process.env.SQL_HOST,
+function normalizeDatabaseUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  let value = raw.trim();
+  if (!value) return null;
+
+  // Strip accidental env var assignment prefix (e.g. "DATABASE_URL=postgresql://...")
+  value = value.replace(/^(?:DATABASE_URL|POSTGRES_URL|NEON_DATABASE_URL)\s*=\s*/i, '').trim();
+
+  // Extract URI if user pasted Neon's CLI command (`psql 'postgresql://...'`) or wrapped it in quotes
+  const extracted = value.match(/^(?:psql\s+)?['"]?(postgres(?:ql)?:\/\/[^\s'"]+)['"]?$/i);
+  if (extracted) {
+    value = extracted[1];
+  } else {
+    value = value.replace(/^['"]+|['"]+$/g, '').trim();
+  }
+
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+      return null;
+    }
+    const hasUnixSocket = Boolean(parsed.searchParams.get('host')?.trim());
+    // Reject pg-connection-string's fallback dummy hostname "base" or empty host without socket
+    if ((!parsed.hostname && !hasUnixSocket) || parsed.hostname.toLowerCase() === 'base') {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+let warnedMalformedUrl = false;
+
+function resolveValidDatabaseUrl(): { url: string | null; rawInvalid: boolean } {
+  const rawPrimary = process.env.DATABASE_URL?.trim();
+  const rawSecondary = process.env.POSTGRES_URL?.trim();
+  const validPrimary = normalizeDatabaseUrl(rawPrimary);
+  if (validPrimary) return { url: validPrimary, rawInvalid: false };
+  const validSecondary = normalizeDatabaseUrl(rawSecondary);
+  if (validSecondary) return { url: validSecondary, rawInvalid: false };
+  const rawInvalid = Boolean(rawPrimary || rawSecondary);
+  if (rawInvalid && !warnedMalformedUrl) {
+    warnedMalformedUrl = true;
+    console.warn(
+      '[db] Ignoring invalid DATABASE_URL/POSTGRES_URL (expected postgres:// or postgresql:// URI without quotes or "psql" prefix).'
+    );
+  }
+  return { url: null, rawInvalid };
+}
+
+function hasLegacySqlConfig(): boolean {
+  return Boolean(
+    process.env.SQL_HOST?.trim() &&
+      process.env.SQL_USER?.trim() &&
+      process.env.SQL_DB_NAME?.trim()
+  );
+}
+
+export function isServerlessRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
+}
+
+export function isDatabaseConfigured(): boolean {
+  const { url } = resolveValidDatabaseUrl();
+  return Boolean(url) || hasLegacySqlConfig();
+}
+
+export function getDatabaseMode(): 'database_url' | 'legacy_sql_env' | 'invalid_url' | 'unconfigured' {
+  const { url, rawInvalid } = resolveValidDatabaseUrl();
+  if (url) return 'database_url';
+  if (hasLegacySqlConfig()) return 'legacy_sql_env';
+  if (rawInvalid) return 'invalid_url';
+  return 'unconfigured';
+}
+
+function shouldUseSslForUrl(connectionString: string): boolean {
+  const lower = connectionString.toLowerCase();
+  if (lower.includes('sslmode=disable')) return false;
+  if (lower.includes('localhost') || lower.includes('127.0.0.1')) {
+    return lower.includes('sslmode=require') || lower.includes('sslmode=verify');
+  }
+  // Hosted PostgreSQL providers (Neon, Supabase, Railway, Cloud SQL public IP) require SSL
+  return true;
+}
+
+function buildPoolConfig(): PoolConfig {
+  const serverless = isServerlessRuntime();
+  const baseConfig: PoolConfig = {
+    // Keep serverless connection pool tiny so Neon Free / PgBouncer pooler limits are never exhausted
+    max: serverless ? 3 : 8,
+    idleTimeoutMillis: serverless ? 5_000 : 8_000,
+    connectionTimeoutMillis: 15_000,
+    allowExitOnIdle: serverless,
+    keepAlive: !serverless,
+    keepAliveInitialDelayMillis: serverless ? undefined : 5_000,
+  };
+
+  const { url: databaseUrl } = resolveValidDatabaseUrl();
+  if (databaseUrl) {
+    return {
+      ...baseConfig,
+      connectionString: databaseUrl,
+      ssl: shouldUseSslForUrl(databaseUrl) ? { rejectUnauthorized: false } : false,
+    };
+  }
+
+  if (hasLegacySqlConfig()) {
+    // Backward-compatible Google AI Studio / Cloud SQL configuration
+    const sqlHost = process.env.SQL_HOST!.trim();
+    const useLegacySsl =
+      process.env.SQL_SSL === 'true' ||
+      (!sqlHost.startsWith('/') &&
+        sqlHost !== 'localhost' &&
+        sqlHost !== '127.0.0.1' &&
+        process.env.SQL_SSL !== 'false' &&
+        serverless);
+
+    return {
+      ...baseConfig,
+      host: sqlHost,
+      port: process.env.SQL_PORT ? Number(process.env.SQL_PORT) : 5432,
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
-      max: 8,
-      idleTimeoutMillis: 8_000,
-      connectionTimeoutMillis: 20_000,
-      keepAlive: true,
-      keepAliveInitialDelayMillis: 5_000,
-    });
+      ...(useLegacySsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    };
+  }
+
+  return baseConfig;
+}
+
+export const createPool = () => {
+  if (!global._postgresPool) {
+    const pool = new Pool(buildPoolConfig());
 
     pool.on('error', (err) => {
       if (isTransientConnectionError(err)) {
-        // Expected when Cloud SQL Developer Edition or proxy closes an idle socket; pg.Pool automatically replaces it
+        // Expected when Neon scale-to-zero or Cloud SQL closes an idle socket; pg.Pool automatically replaces it
         return;
       }
       console.error('Unexpected error on idle SQL pool client:', err.message);
     });
 
-    // Transparent retry for idempotent read queries when Cloud SQL / proxy drops an idle socket
+    // Transparent retry for idempotent read queries when Cloud SQL socket or Neon scale-to-zero briefly reconnects
     const originalQuery = pool.query.bind(pool) as (...args: any[]) => Promise<any>;
+    const retryDelaysMs = [250, 500, 900, 1400];
     (pool as any).query = async (...args: any[]) => {
       const canRetry = isReadOnlySql(args[0]) && typeof args[args.length - 1] !== 'function';
-      const maxAttempts = canRetry ? 3 : 1;
+      const maxAttempts = canRetry ? retryDelaysMs.length + 1 : 1;
       let lastErr: any;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
@@ -73,7 +208,7 @@ export const createPool = () => {
         } catch (err: any) {
           lastErr = err;
           if (attempt < maxAttempts && isTransientConnectionError(err)) {
-            await new Promise((resolve) => setTimeout(resolve, attempt * 250));
+            await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt - 1] ?? 500));
             continue;
           }
           throw err;
@@ -87,5 +222,37 @@ export const createPool = () => {
   return global._postgresPool;
 };
 
-const pool = createPool();
+export const pool = createPool();
 export const db = drizzle(pool, { schema });
+
+export async function checkDatabaseHealth(): Promise<{
+  ok: boolean;
+  mode: string;
+  latencyMs: number;
+  error?: string;
+}> {
+  const mode = getDatabaseMode();
+  if (mode === 'unconfigured' || mode === 'invalid_url') {
+    return {
+      ok: false,
+      mode,
+      latencyMs: 0,
+      error:
+        mode === 'invalid_url'
+          ? 'DATABASE_URL is malformed (expected postgres:// or postgresql:// URI without quotes or "psql" prefix).'
+          : 'Database environment variables are not configured (set DATABASE_URL).',
+    };
+  }
+  const start = performance.now();
+  try {
+    await pool.query('SELECT 1 AS ok');
+    return { ok: true, mode, latencyMs: Math.round(performance.now() - start) };
+  } catch {
+    return {
+      ok: false,
+      mode,
+      latencyMs: Math.round(performance.now() - start),
+      error: 'Unable to reach PostgreSQL database.',
+    };
+  }
+}
