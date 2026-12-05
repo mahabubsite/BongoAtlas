@@ -126,8 +126,11 @@ function sendCached(res: any, data: any, hit: boolean, maxAgeSec = 60) {
 
 // 1. Slim & Cached Bootstrap endpoint for homepage & global chrome (eliminates 300KB SELECT * bloat)
 router.get('/bootstrap', async (_req, res) => {
+  const startedAt = performance.now();
+  console.info('[bootstrap] Route entered');
   try {
     const { data, hit } = await getOrSetCache('public:bootstrap', 1_200_000, async () => {
+      console.info('[bootstrap] Executing database queries');
       const [
         langList,
         divList,
@@ -313,12 +316,22 @@ router.get('/bootstrap', async (_req, res) => {
       };
     });
 
+    console.info('[bootstrap] Response ready', {
+      cacheHit: hit,
+      divisions: data.divisions?.length ?? 0,
+      places: data.places?.length ?? 0,
+      durationMs: Math.round(performance.now() - startedAt),
+    });
     sendCached(res, data, hit, 120);
   } catch (error: any) {
     const pgCode = error?.code || error?.cause?.code;
+    const safeMsg = String(error?.message || 'Unknown bootstrap error').replace(
+      /postgres(?:ql)?:\/\/[^\s'"]+/gi,
+      '[redacted-db-uri]'
+    );
     console.error('[bootstrap] Failed to query encyclopedia data:', {
       code: pgCode,
-      message: error?.message || 'Unknown bootstrap error',
+      message: safeMsg,
     });
     const isDbOutage =
       pgCode === '42P01' ||

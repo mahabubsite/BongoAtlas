@@ -11,7 +11,13 @@ import mapRoutes from './routes/map.ts';
 import { recordApiRequest } from './cache.ts';
 import { isGeminiConfigured } from './ai.ts';
 import { getStorageStatus } from './storage.ts';
-import { checkDatabaseHealth, db, isServerlessRuntime } from '../db/index.ts';
+import {
+  checkDatabaseHealth,
+  db,
+  getDatabaseMode,
+  isDatabaseConfigured,
+  isServerlessRuntime,
+} from '../db/index.ts';
 import { ensureSeeded } from '../db/seed.ts';
 import { articles, districts, divisions, historicalPlaces, quizCategories } from '../db/schema.ts';
 
@@ -104,6 +110,13 @@ function handleRobots(req: express.Request, res: express.Response) {
 export function createApiApp(): express.Express {
   const app = express();
   const serverless = isServerlessRuntime();
+  console.info('[express-init] Initializing Express application', {
+    serverless,
+    databaseConfigured: isDatabaseConfigured(),
+    databaseMode: getDatabaseMode(),
+    storageProvider: getStorageStatus().provider,
+    aiConfigured: isGeminiConfigured(),
+  });
 
   // Security headers & JSON body parsing (8mb allows 4MB base64 admin image uploads)
   app.set('trust proxy', 1);
@@ -121,6 +134,16 @@ export function createApiApp(): express.Express {
       } catch {
         // Keep original req.url if parsing fails
       }
+    }
+    next();
+  });
+
+  app.use((req, _res, next) => {
+    if (req.path.startsWith('/api')) {
+      console.info('[middleware] API request', {
+        method: req.method,
+        path: req.path,
+      });
     }
     next();
   });
@@ -217,14 +240,20 @@ export function createApiApp(): express.Express {
     };
   }
 
-  // Health & diagnostics endpoint (safe — never exposes secrets or stack traces)
+  // Diagnostic health endpoint (safe — booleans & status only, never exposes secrets or stack traces)
   app.get('/api/health', async (_req, res) => {
     const dbStatus = await checkDatabaseHealth();
     const storage = getStorageStatus();
     const statusCode = dbStatus.ok ? 200 : 503;
+    res.setHeader('Cache-Control', 'no-store');
     res.status(statusCode).json({
       ok: dbStatus.ok,
+      serverStatus: 'running',
       runtime: serverless ? 'vercel-serverless' : 'node-standalone',
+      nodeEnv: process.env.NODE_ENV || 'development',
+      databaseConfigured: dbStatus.configured,
+      databaseConnected: dbStatus.connected,
+      schemaAvailable: dbStatus.schemaAvailable,
       database: dbStatus,
       storage,
       aiConfigured: isGeminiConfigured(),
@@ -253,17 +282,22 @@ export function createApiApp(): express.Express {
   app.get('/robots.txt', handleRobots);
 
   // Clean 404 JSON for unmatched /api/* endpoints
-  app.use('/api', (_req, res) => {
+  app.use('/api', (req, res) => {
+    console.warn('[api-404] Unmatched API route', { method: req.method, path: req.path });
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Global sanitized error handler (never expose raw stack traces or secrets to browser)
   app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const safeMsg = String(err?.message || 'Unknown error').replace(
+      /postgres(?:ql)?:\/\/[^\s'"]+/gi,
+      '[redacted-db-uri]'
+    );
     console.error('[express-error]', {
       method: req.method,
       path: req.path,
       code: err?.code || err?.cause?.code || undefined,
-      message: err?.message || 'Unknown error',
+      message: safeMsg,
     });
     if (res.headersSent) return;
     const status = typeof err?.status === 'number' ? err.status : 500;

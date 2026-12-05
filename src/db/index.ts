@@ -183,8 +183,35 @@ function buildPoolConfig(): PoolConfig {
   return baseConfig;
 }
 
+function scrubDatabaseErrorMessage(raw: any): string {
+  return String(raw || 'Unknown database error').replace(
+    /postgres(?:ql)?:\/\/[^\s'"]+/gi,
+    '[redacted-db-uri]'
+  );
+}
+
+function summarizeQueryKind(queryArg: any): string {
+  const sqlText =
+    typeof queryArg === 'string'
+      ? queryArg
+      : typeof queryArg?.text === 'string'
+        ? queryArg.text
+        : '';
+  const firstWord = sqlText.trim().split(/\s+/)[0]?.toUpperCase() || 'SQL';
+  return firstWord.slice(0, 16);
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
+    const mode = getDatabaseMode();
+    const configured = isDatabaseConfigured();
+    const serverless = isServerlessRuntime();
+    console.info('[db] Initializing PostgreSQL pool', {
+      mode,
+      configured,
+      serverless,
+    });
+
     const pool = new Pool(buildPoolConfig());
 
     pool.on('error', (err) => {
@@ -192,7 +219,10 @@ export const createPool = () => {
         // Expected when Neon scale-to-zero or Cloud SQL closes an idle socket; pg.Pool automatically replaces it
         return;
       }
-      console.error('Unexpected error on idle SQL pool client:', err.message);
+      console.error('[db] Unexpected error on idle SQL pool client:', {
+        code: (err as any)?.code,
+        message: scrubDatabaseErrorMessage(err?.message),
+      });
     });
 
     // Transparent retry for idempotent read queries when Cloud SQL socket or Neon scale-to-zero briefly reconnects
@@ -201,16 +231,29 @@ export const createPool = () => {
     (pool as any).query = async (...args: any[]) => {
       const canRetry = isReadOnlySql(args[0]) && typeof args[args.length - 1] !== 'function';
       const maxAttempts = canRetry ? retryDelaysMs.length + 1 : 1;
+      const queryKind = summarizeQueryKind(args[0]);
       let lastErr: any;
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         try {
           return await originalQuery(...args);
         } catch (err: any) {
           lastErr = err;
+          const code = err?.code || err?.cause?.code;
           if (attempt < maxAttempts && isTransientConnectionError(err)) {
+            console.warn('[db-query] Transient connection error, retrying', {
+              queryKind,
+              attempt,
+              code,
+            });
             await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt - 1] ?? 500));
             continue;
           }
+          console.error('[db-query] Query execution failed', {
+            queryKind,
+            attempt,
+            code,
+            message: scrubDatabaseErrorMessage(err?.message),
+          });
           throw err;
         }
       }
@@ -225,16 +268,42 @@ export const createPool = () => {
 export const pool = createPool();
 export const db = drizzle(pool, { schema });
 
+const CORE_REQUIRED_TABLES = [
+  'users',
+  'languages',
+  'divisions',
+  'districts',
+  'historical_periods',
+  'historical_places',
+  'personalities',
+  'articles',
+  'site_settings',
+  'quiz_categories',
+  'quiz_questions',
+];
+
 export async function checkDatabaseHealth(): Promise<{
   ok: boolean;
+  configured: boolean;
+  connected: boolean;
+  schemaAvailable: boolean;
+  tableCount: number;
+  missingCoreTables: string[];
   mode: string;
   latencyMs: number;
   error?: string;
+  errorCode?: string;
 }> {
   const mode = getDatabaseMode();
-  if (mode === 'unconfigured' || mode === 'invalid_url') {
+  const configured = isDatabaseConfigured();
+  if (!configured || mode === 'unconfigured' || mode === 'invalid_url') {
     return {
       ok: false,
+      configured: false,
+      connected: false,
+      schemaAvailable: false,
+      tableCount: 0,
+      missingCoreTables: CORE_REQUIRED_TABLES,
       mode,
       latencyMs: 0,
       error:
@@ -246,22 +315,52 @@ export async function checkDatabaseHealth(): Promise<{
   const start = performance.now();
   try {
     await pool.query('SELECT 1 AS ok');
-    return { ok: true, mode, latencyMs: Math.round(performance.now() - start) };
-  } catch (err: any) {
-    const safeMsg = String(err?.message || 'Database connection failed').replace(
-      /postgres(?:ql)?:\/\/[^\s]+/gi,
-      '[redacted-db-uri]'
+    const tablesRes = await pool.query(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public'`
     );
+    const existing = new Set<string>(tablesRes.rows.map((r: any) => String(r.tablename)));
+    const missingCoreTables = CORE_REQUIRED_TABLES.filter((t) => !existing.has(t));
+    const schemaAvailable = missingCoreTables.length === 0;
+    const latencyMs = Math.round(performance.now() - start);
+    console.info('[db-health] Probe complete', {
+      mode,
+      connected: true,
+      schemaAvailable,
+      tableCount: existing.size,
+      latencyMs,
+    });
+    return {
+      ok: schemaAvailable,
+      configured: true,
+      connected: true,
+      schemaAvailable,
+      tableCount: existing.size,
+      missingCoreTables,
+      mode,
+      latencyMs,
+      ...(!schemaAvailable
+        ? { error: `Missing core tables: ${missingCoreTables.join(', ')}` }
+        : {}),
+    };
+  } catch (err: any) {
+    const code = err?.code || err?.cause?.code || undefined;
+    const safeMsg = scrubDatabaseErrorMessage(err?.message || 'Database connection failed');
     console.error('[db-health] Health check failed:', {
       mode,
-      code: err?.code || err?.cause?.code || undefined,
+      code,
       message: safeMsg,
     });
     return {
       ok: false,
+      configured: true,
+      connected: false,
+      schemaAvailable: false,
+      tableCount: 0,
+      missingCoreTables: CORE_REQUIRED_TABLES,
       mode,
       latencyMs: Math.round(performance.now() - start),
       error: 'Unable to reach PostgreSQL database.',
+      ...(code ? { errorCode: String(code) } : {}),
     };
   }
 }
